@@ -3,6 +3,8 @@
 //! Configuration files store endpoints, profile selection, username, and safety
 //! limits — never passwords. Unknown fields fail loudly via `deny_unknown_fields`.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -27,7 +29,7 @@ pub enum TlsMode {
     StartTls,
     /// Negotiate TLS immediately on connect (IMAPS / SMTPS).
     ImplicitTls,
-    /// Plaintext TCP without TLS (only for local test servers).
+    /// Plaintext TCP without TLS (only for local loopback test servers).
     Plaintext,
 }
 
@@ -43,6 +45,9 @@ pub struct ImapConfig {
     pub tls: TlsMode,
     /// Allow a self-signed certificate when connecting to a loopback address.
     pub allow_localhost_self_signed: bool,
+    /// Optional path to a PEM CA/server certificate to trust (for pinned Bridge certs).
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
 }
 
 impl Default for ImapConfig {
@@ -52,6 +57,7 @@ impl Default for ImapConfig {
             port: 1143,
             tls: TlsMode::StartTls,
             allow_localhost_self_signed: true,
+            ca_cert_path: None,
         }
     }
 }
@@ -68,6 +74,9 @@ pub struct SmtpConfig {
     pub tls: TlsMode,
     /// Allow a self-signed certificate when connecting to a loopback address.
     pub allow_localhost_self_signed: bool,
+    /// Optional path to a PEM CA/server certificate to trust.
+    #[serde(default)]
+    pub ca_cert_path: Option<PathBuf>,
 }
 
 impl Default for SmtpConfig {
@@ -77,6 +86,7 @@ impl Default for SmtpConfig {
             port: 1025,
             tls: TlsMode::StartTls,
             allow_localhost_self_signed: true,
+            ca_cert_path: None,
         }
     }
 }
@@ -137,30 +147,20 @@ impl Config {
 
     /// Validate configuration invariants.
     pub fn validate(&self) -> Result<()> {
-        if self.imap.host.trim().is_empty() {
-            return Err(Error::InvalidConfig {
-                field: "imap.host".to_owned(),
-                reason: "must not be empty".to_owned(),
-            });
-        }
-        if self.imap.port == 0 {
-            return Err(Error::InvalidConfig {
-                field: "imap.port".to_owned(),
-                reason: "must be between 1 and 65535".to_owned(),
-            });
-        }
-        if self.smtp.host.trim().is_empty() {
-            return Err(Error::InvalidConfig {
-                field: "smtp.host".to_owned(),
-                reason: "must not be empty".to_owned(),
-            });
-        }
-        if self.smtp.port == 0 {
-            return Err(Error::InvalidConfig {
-                field: "smtp.port".to_owned(),
-                reason: "must be between 1 and 65535".to_owned(),
-            });
-        }
+        validate_endpoint(
+            "imap",
+            &self.imap.host,
+            self.imap.port,
+            self.imap.tls,
+            self.imap.allow_localhost_self_signed,
+        )?;
+        validate_endpoint(
+            "smtp",
+            &self.smtp.host,
+            self.smtp.port,
+            self.smtp.tls,
+            self.smtp.allow_localhost_self_signed,
+        )?;
         if self.safety.trash_folder.trim().is_empty() {
             return Err(Error::InvalidConfig {
                 field: "safety.trash_folder".to_owned(),
@@ -180,30 +180,59 @@ impl Config {
                     .to_owned(),
             });
         }
-        if self.imap.allow_localhost_self_signed && !is_loopback_host(&self.imap.host) {
-            return Err(Error::InvalidConfig {
-                field: "imap.allow_localhost_self_signed".to_owned(),
-                reason: format!(
-                    "only permitted for loopback hosts, not '{}'",
-                    self.imap.host
-                ),
-            });
-        }
-        if self.smtp.allow_localhost_self_signed && !is_loopback_host(&self.smtp.host) {
-            return Err(Error::InvalidConfig {
-                field: "smtp.allow_localhost_self_signed".to_owned(),
-                reason: format!(
-                    "only permitted for loopback hosts, not '{}'",
-                    self.smtp.host
-                ),
-            });
-        }
         Ok(())
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "::1" | "localhost")
+fn validate_endpoint(
+    prefix: &str,
+    host: &str,
+    port: u16,
+    tls: TlsMode,
+    allow_localhost_self_signed: bool,
+) -> Result<()> {
+    if host.trim().is_empty() {
+        return Err(Error::InvalidConfig {
+            field: format!("{prefix}.host"),
+            reason: "must not be empty".to_owned(),
+        });
+    }
+    if port == 0 {
+        return Err(Error::InvalidConfig {
+            field: format!("{prefix}.port"),
+            reason: "must be between 1 and 65535".to_owned(),
+        });
+    }
+    if allow_localhost_self_signed && !is_loopback_host(host) {
+        return Err(Error::InvalidConfig {
+            field: format!("{prefix}.allow_localhost_self_signed"),
+            reason: format!("only permitted for loopback hosts, not '{host}'"),
+        });
+    }
+    if tls == TlsMode::Plaintext && !is_loopback_host(host) {
+        return Err(Error::InvalidConfig {
+            field: format!("{prefix}.tls"),
+            reason: format!(
+                "plaintext transport is only permitted for loopback hosts, not '{host}'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` when `host` refers to the local loopback interface.
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -245,6 +274,21 @@ allow_localhost_self_signed = true
     }
 
     #[test]
+    fn rejects_plaintext_for_remote_host() {
+        let toml = r#"
+profile = "generic_imap"
+
+[imap]
+host = "imap.example.test"
+port = 143
+tls = "plaintext"
+allow_localhost_self_signed = false
+"#;
+        let err = Config::from_toml(toml).unwrap_err();
+        assert!(err.to_string().contains("plaintext transport"));
+    }
+
+    #[test]
     fn rejects_permanent_delete_flag() {
         let toml = r#"
 [safety]
@@ -255,5 +299,16 @@ allow_permanent_delete = true
 "#;
         let err = Config::from_toml(toml).unwrap_err();
         assert!(err.to_string().contains("allow_permanent_delete"));
+    }
+
+    #[test]
+    fn recognizes_loopback_hosts() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.42"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(!is_loopback_host("imap.example.test"));
+        assert!(!is_loopback_host("10.0.0.1"));
     }
 }
