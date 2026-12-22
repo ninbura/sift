@@ -1,0 +1,6 @@
+# Pinned so every machine, agent, and CI run uses the same rustc and clippy.
+# Bump deliberately in its own PR alongside Cargo.toml's rust-version.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

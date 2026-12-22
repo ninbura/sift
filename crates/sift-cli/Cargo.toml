@@ -1,0 +1,19 @@
+[package]
+name = "sift-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sift"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+sift-core = { path = "../sift-core" }
+sift-mcp = { path = "../sift-mcp" }
+
+[lints]
+workspace = true
