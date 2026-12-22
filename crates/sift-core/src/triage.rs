@@ -6,9 +6,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use imap_proto::BodyStructure;
-use mail_parser::{HeaderName, MessageParser};
+use mail_parser::{HeaderName, MessageParser, PartKind};
 
 use crate::error::{Error, Result};
 use crate::types::{
@@ -19,6 +19,24 @@ use crate::types::{
 /// Normalize a raw email address string to trimmed lowercase.
 pub fn normalize_email(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
+}
+
+/// Canonicalize a `Message-ID` so summaries and parsed details always match
+/// (`<id@host>` with angle brackets preserved).
+pub fn normalize_message_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let inner = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if inner.is_empty() {
+        return None;
+    }
+    Some(format!("<{inner}>"))
 }
 
 /// Extract the lowercase domain portion of an email address (or `"unknown"`).
@@ -37,7 +55,6 @@ pub fn decode_rfc2047(raw: &[u8]) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    // Fast path for plain ASCII without encoded-word markers.
     if !raw.windows(2).any(|w| w == b"=?") {
         return String::from_utf8_lossy(raw).trim().to_owned();
     }
@@ -80,7 +97,6 @@ pub fn parse_list_unsubscribe_header(raw_header_block: &[u8]) -> Option<String> 
             }
         }
     }
-    // Fallback simple line scan if the server returned only the header line without trailing CRLF.
     let raw_str = String::from_utf8_lossy(raw_header_block);
     for line in raw_str.lines() {
         if let Some((name, val)) = line.split_once(':') {
@@ -99,20 +115,9 @@ pub fn parse_list_unsubscribe_header(raw_header_block: &[u8]) -> Option<String> 
 pub fn has_attachments_in_bodystructure(bs: &BodyStructure<'_>) -> bool {
     match bs {
         BodyStructure::Basic { common, .. } | BodyStructure::Text { common, .. } => {
-            if let Some(disp) = &common.disposition {
-                if disp.ty.eq_ignore_ascii_case("attachment") {
-                    return true;
-                }
-                if disp.params.as_ref().is_some_and(|params| {
-                    params
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case("filename"))
-                }) && !disp.ty.eq_ignore_ascii_case("inline")
-                {
-                    return true;
-                }
+            if is_attachment_disposition(common.disposition.as_ref()) {
+                return true;
             }
-            // Treat non-text/non-inline binary parts with a `name` parameter as attachments.
             let is_text = common.ty.ty.eq_ignore_ascii_case("text");
             let is_inline = common
                 .disposition
@@ -129,19 +134,33 @@ pub fn has_attachments_in_bodystructure(bs: &BodyStructure<'_>) -> bool {
             false
         }
         BodyStructure::Message { common, body, .. } => {
-            if common
-                .disposition
-                .as_ref()
-                .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"))
-            {
+            if is_attachment_disposition(common.disposition.as_ref()) {
                 return true;
             }
             has_attachments_in_bodystructure(body)
         }
-        BodyStructure::Multipart { bodies, .. } => {
+        BodyStructure::Multipart { common, bodies, .. } => {
+            if is_attachment_disposition(common.disposition.as_ref()) {
+                return true;
+            }
             bodies.iter().any(has_attachments_in_bodystructure)
         }
     }
+}
+
+fn is_attachment_disposition(disp: Option<&imap_proto::ContentDisposition<'_>>) -> bool {
+    let Some(disp) = disp else {
+        return false;
+    };
+    if disp.ty.eq_ignore_ascii_case("attachment") {
+        return true;
+    }
+    !disp.ty.eq_ignore_ascii_case("inline")
+        && disp.params.as_ref().is_some_and(|params| {
+            params
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("filename"))
+        })
 }
 
 /// Parse a raw RFC 5322 message into a structured [`MessageDetail`].
@@ -157,10 +176,7 @@ pub fn parse_raw_message(uid: u32, flags: Vec<String>, raw: &[u8]) -> Result<Mes
     let to = collect_addresses(parsed.to());
     let cc = collect_addresses(parsed.cc());
     let subject = parsed.subject().unwrap_or_default().trim().to_owned();
-    let message_id = parsed
-        .message_id()
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty());
+    let message_id = parsed.message_id().and_then(normalize_message_id);
 
     let date = parsed
         .date()
@@ -173,7 +189,12 @@ pub fn parse_raw_message(uid: u32, flags: Vec<String>, raw: &[u8]) -> Result<Mes
         Some(text_parts.join("\n"))
     };
 
-    let html_parts: Vec<String> = parsed.html_bodies().map(|s| s.into_owned()).collect();
+    // Only collect genuine HTML parts so plain-text emails are not duplicated as synthesized HTML.
+    let html_parts: Vec<String> = parsed
+        .html_body()
+        .filter(|part| matches!(part.kind(), PartKind::Html))
+        .filter_map(|part| part.text().map(|s| s.into_owned()))
+        .collect();
     let html_body = if html_parts.is_empty() {
         None
     } else {
@@ -306,7 +327,6 @@ pub fn aggregate_senders(
     let mut senders: Vec<SenderStats> = by_sender
         .into_iter()
         .map(|(sender, mut acc)| {
-            // Order newest first (by date descending, then UID descending) for samples.
             acc.samples
                 .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
@@ -352,7 +372,6 @@ pub fn aggregate_senders(
             .then_with(|| a.sender.cmp(&b.sender))
     });
 
-    // Roll up domain stats from the full sender list (before applying top_n).
     struct DomainAcc {
         message_count: usize,
         unread_count: usize,
@@ -424,13 +443,28 @@ pub fn aggregate_senders(
 
 /// Filter header summaries according to [`SearchQuery`].
 ///
-/// Runs client-side after any server-side IMAP `UID SEARCH` pre-filtering so
-/// UTF-8 queries, attachment flags, and `List-Unsubscribe` filters behave
-/// identically across Proton Mail Bridge, generic IMAP, and unit fakes.
+/// Runs client-side after lossless server-side IMAP `UID SEARCH` pre-filtering so
+/// UTC date boundaries, RFC 2047 decoded headers, UTF-8 terms, attachment flags,
+/// and `List-Unsubscribe` filters behave identically across all IMAP servers.
 pub fn filter_messages(headers: &[MessageSummary], query: &SearchQuery) -> Vec<MessageSummary> {
-    let from_needle = query.from.as_deref().map(str::to_lowercase);
-    let to_needle = query.to.as_deref().map(str::to_lowercase);
-    let subject_needle = query.subject.as_deref().map(str::to_lowercase);
+    let from_needle = query
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let to_needle = query
+        .to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let subject_needle = query
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
 
     headers
         .iter()
@@ -506,33 +540,24 @@ pub fn filter_messages(headers: &[MessageSummary], query: &SearchQuery) -> Vec<M
         .collect()
 }
 
-/// Build an RFC 3501 `UID SEARCH` criteria string for safe ASCII pre-filtering.
+/// Build an RFC 3501 `UID SEARCH` criteria string guaranteed to return a superset
+/// of [`filter_messages`] matches.
 ///
-/// Non-ASCII text terms are skipped here and enforced by [`filter_messages`] so
-/// servers without `CHARSET UTF-8` never reject the search command.
+/// - `SEEN`/`UNSEEN` and `FLAGGED`/`UNFLAGGED` are exact on the server.
+/// - `SINCE`/`BEFORE` are widened by ±1 day so timezone offsets in `INTERNALDATE`
+///   cannot cause false negatives before exact UTC filtering in [`filter_messages`].
+/// - `FROM`/`TO`/`SUBJECT` are evaluated client-side on decoded headers so RFC 2047
+///   encoded headers and quoted characters are never missed by raw server search.
 pub fn build_imap_search_criteria(query: &SearchQuery) -> String {
     let mut terms = Vec::new();
 
-    if let Some(from) = &query.from {
-        if let Some(quoted) = quote_ascii_search_term(from) {
-            terms.push(format!("FROM {quoted}"));
-        }
-    }
-    if let Some(to) = &query.to {
-        if let Some(quoted) = quote_ascii_search_term(to) {
-            terms.push(format!("TO {quoted}"));
-        }
-    }
-    if let Some(subject) = &query.subject {
-        if let Some(quoted) = quote_ascii_search_term(subject) {
-            terms.push(format!("SUBJECT {quoted}"));
-        }
-    }
     if let Some(since) = query.since {
-        terms.push(format!("SINCE {}", format_imap_date(since)));
+        let widened = since.checked_sub_days(Days::new(1)).unwrap_or(since);
+        terms.push(format!("SINCE {}", format_imap_date(widened)));
     }
     if let Some(before) = query.before {
-        terms.push(format!("BEFORE {}", format_imap_date(before)));
+        let widened = before.checked_add_days(Days::new(1)).unwrap_or(before);
+        terms.push(format!("BEFORE {}", format_imap_date(widened)));
     }
     if let Some(seen) = query.seen {
         terms.push(if seen { "SEEN" } else { "UNSEEN" }.to_owned());
@@ -546,15 +571,6 @@ pub fn build_imap_search_criteria(query: &SearchQuery) -> String {
     } else {
         terms.join(" ")
     }
-}
-
-fn quote_ascii_search_term(term: &str) -> Option<String> {
-    let trimmed = term.trim();
-    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let escaped = trimmed.replace('\\', r"\\").replace('"', r#"\""#);
-    Some(format!("\"{escaped}\""))
 }
 
 /// Format a [`NaiveDate`] as RFC 3501 `date-text` (for example `22-Dec-2026`).
@@ -686,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_messages_with_utf8_and_flags() {
+    fn filters_messages_with_utf8_trimmed_terms_and_flags() {
         let msgs = vec![
             sample_msg(1, "cafe@example.test", "Reçu Café", 10, false, true, false),
             sample_msg(
@@ -700,28 +716,28 @@ mod tests {
             ),
         ];
         let mut q = SearchQuery::new("INBOX");
-        q.subject = Some("café".to_owned());
+        q.subject = Some("  café  ".to_owned());
         q.has_attachments = Some(true);
 
         let matched = filter_messages(&msgs, &q);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].uid, 1);
-
-        // Non-ASCII subject must not be emitted into ASCII IMAP SEARCH criteria.
         assert_eq!(build_imap_search_criteria(&q), "ALL");
     }
 
     #[test]
-    fn builds_imap_search_criteria_with_escaping() {
+    fn builds_lossless_superset_imap_search_criteria() {
         let mut q = SearchQuery::new("INBOX");
         q.from = Some("promo@example.test".to_owned());
-        q.subject = Some(r#"Offer "50%""#.to_owned());
-        q.since = NaiveDate::from_ymd_opt(2026, 12, 1);
+        q.since = NaiveDate::from_ymd_opt(2026, 12, 2);
+        q.before = NaiveDate::from_ymd_opt(2026, 12, 10);
         q.seen = Some(false);
+        q.flagged = Some(true);
 
+        // Dates are widened by ±1 day so server-local timezone dates never drop UTC matches.
         assert_eq!(
             build_imap_search_criteria(&q),
-            r#"FROM "promo@example.test" SUBJECT "Offer \"50%\"" SINCE 01-Dec-2026 UNSEEN"#
+            "SINCE 01-Dec-2026 BEFORE 11-Dec-2026 UNSEEN FLAGGED"
         );
     }
 
@@ -736,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_rfc2047_words_and_parses_mime_message() {
+    fn decodes_rfc2047_and_parses_mime_without_synthesizing_html() {
         assert_eq!(
             decode_rfc2047(b"=?UTF-8?Q?Receipt_=E2=82=AC10?="),
             "Receipt €10"
@@ -767,6 +783,7 @@ mod tests {
 
         let detail = parse_raw_message(42, vec!["\\Seen".to_owned()], raw.as_bytes()).unwrap();
         assert_eq!(detail.uid, 42);
+        assert_eq!(detail.message_id.as_deref(), Some("<inv-42@example.test>"));
         assert_eq!(detail.subject, "Invoice #42 €19");
         assert_eq!(detail.from[0].address, "billing@example.test");
         assert_eq!(detail.from[0].name.as_deref(), Some("Billing Team"));
@@ -775,6 +792,7 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("invoice is attached"));
+        assert!(detail.html_body.is_none());
         assert_eq!(detail.attachments.len(), 1);
         assert_eq!(
             detail.attachments[0].filename.as_deref(),

@@ -271,18 +271,36 @@ impl SearchQuery {
     }
 }
 
+/// UID listing returned by an IMAP backend alongside the mailbox's `UIDVALIDITY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UidListing {
+    /// Mailbox `UIDVALIDITY` observed when the UIDs were queried.
+    pub uid_validity: Option<u32>,
+    /// Sorted matching UIDs.
+    pub uids: Vec<u32>,
+}
+
+/// Outcome of a low-level `UID MOVE` batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveBatchResult {
+    /// Number of messages confirmed moved (from `COPYUID` when provided, else requested count).
+    pub confirmed_count: usize,
+}
+
 /// Paginated list of compact message summaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagePage {
     /// Mailbox queried.
     pub folder: String,
+    /// Mailbox `UIDVALIDITY` observed during this query (for safe follow-up mutations).
+    pub uid_validity: Option<u32>,
     /// Total matching messages before pagination.
     pub total_messages: usize,
     /// Offset applied.
     pub offset: usize,
     /// Effective page size limit.
     pub limit: usize,
-    /// `true` when additional messages remain past `offset + messages.len()`.
+    /// `true` when additional messages remain past the consumed UID window.
     pub has_more: bool,
     /// Returned message summaries.
     pub messages: Vec<MessageSummary>,

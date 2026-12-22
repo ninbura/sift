@@ -8,16 +8,25 @@ use std::future::Future;
 
 use crate::error::Result;
 use crate::mailbox::MailboxInfo;
-use crate::types::{MessageSummary, RawMessage};
+use crate::types::{MessageSummary, MoveBatchResult, RawMessage, UidListing};
 
 /// Low-level IMAP operations consumed by [`crate::engine::MailEngine`].
 pub trait ImapBackend: Send {
     /// List all selectable mailboxes with live message and unread counts.
     fn list_mailboxes(&mut self) -> impl Future<Output = Result<Vec<MailboxInfo>>> + Send;
 
-    /// Query live message and unread counts for a single mailbox.
+    /// Query live message, unread counts, and special-use metadata for a single mailbox.
     fn mailbox_status(&mut self, mailbox: &str)
         -> impl Future<Output = Result<MailboxInfo>> + Send;
+
+    /// List direct or nested child mailbox names under `mailbox` (for empty-only delete guards).
+    fn list_children(&mut self, mailbox: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
+
+    /// Issue read-only `EXAMINE` and return live `(exists, uid_validity)` from the server.
+    fn examine_mailbox(
+        &mut self,
+        mailbox: &str,
+    ) -> impl Future<Output = Result<(u32, Option<u32>)>> + Send;
 
     /// Create a new mailbox on the server.
     fn create_mailbox(&mut self, mailbox: &str) -> impl Future<Output = Result<()>> + Send;
@@ -28,12 +37,12 @@ pub trait ImapBackend: Send {
     /// Delete a mailbox on the server. Callers must enforce empty-only safety first.
     fn delete_mailbox(&mut self, mailbox: &str) -> impl Future<Output = Result<()>> + Send;
 
-    /// Return sorted UIDs in `mailbox` matching an RFC 3501 `UID SEARCH` criteria string.
+    /// Return sorted UIDs (and `UIDVALIDITY`) in `mailbox` matching an RFC 3501 `UID SEARCH` criteria string.
     fn list_uids(
         &mut self,
         mailbox: &str,
         imap_search_criteria: &str,
-    ) -> impl Future<Output = Result<Vec<u32>>> + Send;
+    ) -> impl Future<Output = Result<UidListing>> + Send;
 
     /// Fetch header-only metadata for `uids` in `mailbox` without marking `\Seen`.
     fn fetch_headers(
@@ -50,12 +59,16 @@ pub trait ImapBackend: Send {
     ) -> impl Future<Output = Result<RawMessage>> + Send;
 
     /// Move `uids` from `source` to `destination` using `UID MOVE`.
+    ///
+    /// When `expected_uid_validity` is `Some(v)`, the backend must verify the mailbox's
+    /// live `UIDVALIDITY` matches `v` before moving any messages.
     fn move_uids(
         &mut self,
         source: &str,
         destination: &str,
         uids: &[u32],
-    ) -> impl Future<Output = Result<()>> + Send;
+        expected_uid_validity: Option<u32>,
+    ) -> impl Future<Output = Result<MoveBatchResult>> + Send;
 
     /// Close the IMAP session cleanly.
     fn logout(&mut self) -> impl Future<Output = Result<()>> + Send;

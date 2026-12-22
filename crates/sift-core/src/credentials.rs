@@ -5,7 +5,7 @@
 //! (`Secret Service` on Linux, `Keychain` on macOS, `Credential Manager` on
 //! Windows). Every resolved credential is wrapped in [`Secret`].
 
-use std::env;
+use std::env::{self, VarError};
 use std::fs::File;
 use std::io::Read;
 
@@ -110,7 +110,7 @@ pub fn resolve_default_password(username: &str) -> Result<Secret> {
     resolve_default_password_with(
         username,
         DEFAULT_KEYRING_SERVICE,
-        |var| env::var(var).ok(),
+        |var| env::var(var),
         &OsKeyringStore,
     )
 }
@@ -123,19 +123,35 @@ pub fn resolve_default_password_with<F, K>(
     keyring: &K,
 ) -> Result<Secret>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> std::result::Result<String, VarError>,
     K: KeyringStore,
 {
-    if let Some(raw) = env_lookup(DEFAULT_PASSWORD_ENV) {
-        return ensure_non_empty(raw, &format!("env:{DEFAULT_PASSWORD_ENV}"));
+    match env_lookup(DEFAULT_PASSWORD_ENV) {
+        Ok(raw) => return ensure_non_empty(raw, &format!("env:{DEFAULT_PASSWORD_ENV}")),
+        Err(VarError::NotUnicode(_)) => {
+            return Err(Error::Credentials {
+                source_name: format!("env:{DEFAULT_PASSWORD_ENV}"),
+                reason: "environment variable contains invalid UTF-8".to_owned(),
+            });
+        }
+        Err(VarError::NotPresent) => {}
     }
 
-    if let Some(fd_str) = env_lookup(DEFAULT_PASSWORD_FD_ENV) {
-        let fd: u32 = fd_str.trim().parse().map_err(|_| Error::Credentials {
-            source_name: format!("env:{DEFAULT_PASSWORD_FD_ENV}"),
-            reason: format!("expected non-negative file descriptor number, got '{fd_str}'"),
-        })?;
-        return resolve_from_fd(fd);
+    match env_lookup(DEFAULT_PASSWORD_FD_ENV) {
+        Ok(fd_str) => {
+            let fd: u32 = fd_str.trim().parse().map_err(|_| Error::Credentials {
+                source_name: format!("env:{DEFAULT_PASSWORD_FD_ENV}"),
+                reason: "expected a non-negative integer file descriptor".to_owned(),
+            })?;
+            return resolve_from_fd(fd);
+        }
+        Err(VarError::NotUnicode(_)) => {
+            return Err(Error::Credentials {
+                source_name: format!("env:{DEFAULT_PASSWORD_FD_ENV}"),
+                reason: "environment variable contains invalid UTF-8".to_owned(),
+            });
+        }
+        Err(VarError::NotPresent) => {}
     }
 
     resolve_credential_with_store(
@@ -149,11 +165,17 @@ where
 
 /// Read a password from an environment variable.
 pub fn resolve_from_env(var_name: &str) -> Result<Secret> {
-    let raw = env::var(var_name).map_err(|_| Error::Credentials {
-        source_name: format!("env:{var_name}"),
-        reason: "environment variable is not set".to_owned(),
-    })?;
-    ensure_non_empty(raw, &format!("env:{var_name}"))
+    match env::var(var_name) {
+        Ok(raw) => ensure_non_empty(raw, &format!("env:{var_name}")),
+        Err(VarError::NotPresent) => Err(Error::Credentials {
+            source_name: format!("env:{var_name}"),
+            reason: "environment variable is not set".to_owned(),
+        }),
+        Err(VarError::NotUnicode(_)) => Err(Error::Credentials {
+            source_name: format!("env:{var_name}"),
+            reason: "environment variable contains invalid UTF-8".to_owned(),
+        }),
+    }
 }
 
 /// Read a password from an inherited Unix file descriptor without `unsafe` code.
@@ -206,6 +228,7 @@ fn ensure_non_empty(value: String, source_name: &str) -> Result<Secret> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::ffi::OsString;
     use std::io::Cursor;
 
     use super::*;
@@ -239,7 +262,13 @@ mod tests {
         let secret = resolve_default_password_with(
             "alice@example.test",
             "sift",
-            |var| (var == DEFAULT_PASSWORD_ENV).then(|| "from-env".to_owned()),
+            |var| {
+                if var == DEFAULT_PASSWORD_ENV {
+                    Ok("from-env".to_owned())
+                } else {
+                    Err(VarError::NotPresent)
+                }
+            },
             &keyring,
         )
         .unwrap();
@@ -255,10 +284,39 @@ mod tests {
         );
         let keyring = FakeKeyring { entries };
 
-        let secret =
-            resolve_default_password_with("alice@example.test", "sift", |_| None, &keyring)
-                .unwrap();
+        let secret = resolve_default_password_with(
+            "alice@example.test",
+            "sift",
+            |_| Err(VarError::NotPresent),
+            &keyring,
+        )
+        .unwrap();
         assert_eq!(secret.expose(), "from-keyring");
+    }
+
+    #[test]
+    fn non_utf8_password_env_fails_loudly_without_falling_back() {
+        let mut entries = HashMap::new();
+        entries.insert(
+            ("sift".to_owned(), "alice@example.test".to_owned()),
+            "from-keyring".to_owned(),
+        );
+        let keyring = FakeKeyring { entries };
+
+        let err = resolve_default_password_with(
+            "alice@example.test",
+            "sift",
+            |var| {
+                if var == DEFAULT_PASSWORD_ENV {
+                    Err(VarError::NotUnicode(OsString::from("bad")))
+                } else {
+                    Err(VarError::NotPresent)
+                }
+            },
+            &keyring,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid UTF-8"));
     }
 
     #[test]
@@ -275,14 +333,23 @@ mod tests {
         let keyring = FakeKeyring {
             entries: HashMap::new(),
         };
+        let secret_mistake = "hunter2-secret-value";
         let err = resolve_default_password_with(
             "alice@example.test",
             "sift",
-            |var| (var == DEFAULT_PASSWORD_FD_ENV).then(|| "not-a-number".to_owned()),
+            |var| {
+                if var == DEFAULT_PASSWORD_FD_ENV {
+                    Ok(secret_mistake.to_owned())
+                } else {
+                    Err(VarError::NotPresent)
+                }
+            },
             &keyring,
         )
         .unwrap_err();
-        assert!(err.to_string().contains(DEFAULT_PASSWORD_FD_ENV));
+        let rendered = err.to_string();
+        assert!(rendered.contains(DEFAULT_PASSWORD_FD_ENV));
+        assert!(!rendered.contains(secret_mistake));
     }
 
     #[test]
@@ -294,5 +361,10 @@ mod tests {
             resolve_credential_with_store(&CredentialSource::Explicit(Secret::new("")), &keyring)
                 .unwrap_err();
         assert!(err.to_string().contains("empty"));
+    }
+
+    #[test]
+    fn trace_logging_is_compiled_out_to_protect_imap_credentials() {
+        assert!(log::STATIC_MAX_LEVEL < log::LevelFilter::Trace);
     }
 }

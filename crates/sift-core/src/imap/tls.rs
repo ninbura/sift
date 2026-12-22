@@ -2,7 +2,9 @@
 //!
 //! Supports three certificate trust modes:
 //! 1. Standard WebPKI root certificates (default for remote servers).
-//! 2. Pinned PEM CA/server certificate via `ca_cert_path`.
+//! 2. Pinned PEM certificate via `ca_cert_path` — accepts both an exact DER
+//!    match (supporting Proton Mail Bridge's `CA:TRUE` self-signed certificate)
+//!    and standard chain validation against the pinned PEM roots.
 //! 3. Loopback-only self-signed certificate acceptance for Proton Mail Bridge
 //!    (`127.0.0.1`, `::1`, `localhost`), strictly rejected for remote hosts.
 
@@ -11,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -43,8 +46,11 @@ pub fn build_tls_client_config(
         })?;
 
     let config = if let Some(cert_path) = ca_cert_path {
-        let roots = load_pinned_roots(cert_path)?;
-        builder.with_root_certificates(roots).with_no_client_auth()
+        let verifier = build_pinned_verifier(cert_path, &provider)?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth()
     } else if allow_localhost_self_signed {
         let verifier = LoopbackSelfSignedVerifier {
             supported: provider.signature_verification_algorithms,
@@ -64,11 +70,7 @@ pub fn build_tls_client_config(
 
 /// Convert a hostname or IP literal (including bracketed IPv6 like `[::1]`) into a [`ServerName`].
 pub fn parse_server_name(host: &str) -> Result<ServerName<'static>> {
-    let trimmed = host.trim();
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
+    let unbracketed = normalize_connect_host(host);
 
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return Ok(ServerName::from(ip));
@@ -79,7 +81,19 @@ pub fn parse_server_name(host: &str) -> Result<ServerName<'static>> {
     })
 }
 
-fn load_pinned_roots(path: &Path) -> Result<RootCertStore> {
+/// Strip surrounding whitespace and IPv6 brackets (`[::1]` -> `::1`) for TCP connect / TLS SNI.
+pub fn normalize_connect_host(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+fn build_pinned_verifier(
+    path: &Path,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<PinnedCertVerifier> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
         .map_err(|err| Error::Tls {
             reason: format!("failed to read PEM certificate '{}': {err}", path.display()),
@@ -102,7 +116,7 @@ fn load_pinned_roots(path: &Path) -> Result<RootCertStore> {
     }
 
     let mut store = RootCertStore::empty();
-    let (added, _) = store.add_parsable_certificates(certs);
+    let (added, _) = store.add_parsable_certificates(certs.iter().cloned());
     if added == 0 {
         return Err(Error::Tls {
             reason: format!(
@@ -111,7 +125,74 @@ fn load_pinned_roots(path: &Path) -> Result<RootCertStore> {
             ),
         });
     }
-    Ok(store)
+
+    let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(store), Arc::clone(provider))
+        .build()
+        .map_err(|err| Error::Tls {
+            reason: format!(
+                "failed to build verifier for pinned certificate '{}': {err}",
+                path.display()
+            ),
+        })?;
+
+    Ok(PinnedCertVerifier {
+        pinned_ders: certs,
+        webpki,
+        supported: provider.signature_verification_algorithms,
+    })
+}
+
+/// Accepts an exact end-entity DER match against a pinned certificate (including
+/// Proton Mail Bridge's `CA:TRUE` self-signed cert) or standard chain verification
+/// against the pinned PEM roots, while always verifying TLS handshake signatures.
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    pinned_ders: Vec<CertificateDer<'static>>,
+    webpki: Arc<WebPkiServerVerifier>,
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        if self
+            .pinned_ders
+            .iter()
+            .any(|pinned| pinned.as_ref() == end_entity.as_ref())
+        {
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.webpki
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
 }
 
 /// Certificate verifier that accepts self-signed certificates strictly for loopback
@@ -189,12 +270,13 @@ mod tests {
             ServerName::IpAddress(_)
         ));
         assert!(matches!(
-            parse_server_name("[::1]").unwrap(),
+            parse_server_name(" [::1] ").unwrap(),
             ServerName::IpAddress(_)
         ));
         assert!(matches!(
             parse_server_name("localhost").unwrap(),
             ServerName::DnsName(_)
         ));
+        assert_eq!(normalize_connect_host(" [::1] "), "::1");
     }
 }

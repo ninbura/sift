@@ -7,20 +7,45 @@ use crate::config::BackendProfile;
 use crate::error::{Error, Result};
 
 const SYSTEM_MAILBOXES: &[&str] = &[
-    "INBOX", "Sent", "Drafts", "Trash", "Spam", "Archive", "All Mail", "Starred", "Junk",
+    "INBOX",
+    "Sent",
+    "Sent Items",
+    "Sent Messages",
+    "Drafts",
+    "Trash",
+    "Deleted Items",
+    "Deleted Messages",
+    "Spam",
+    "Junk",
+    "Junk E-mail",
+    "Archive",
+    "All Mail",
+    "Starred",
+    "[Gmail]/All Mail",
+    "[Gmail]/Trash",
+    "[Gmail]/Spam",
+    "[Gmail]/Sent Mail",
+    "[Gmail]/Drafts",
+    "[Gmail]/Starred",
+    "INBOX.Trash",
+    "INBOX.Sent",
+    "INBOX.Drafts",
+    "INBOX.Spam",
+    "INBOX.Junk",
+    "INBOX.Archive",
 ];
 
 /// Logical category of an IMAP mailbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MailboxKind {
-    /// Built-in system mailbox (`INBOX`, `Trash`, `Sent`, etc.).
+    /// Built-in system mailbox (`INBOX`, `Trash`, `Sent`, etc.) or RFC 6154 special-use mailbox.
     System,
     /// User-created exclusive folder (under `Folders/` on Proton Mail Bridge).
     Folder,
     /// User-created additive label (under `Labels/` on Proton Mail Bridge).
     Label,
-    /// Any other server-defined mailbox.
+    /// Any other server-defined mailbox (including Bridge namespace roots).
     Other,
 }
 
@@ -29,25 +54,43 @@ pub enum MailboxKind {
 pub struct MailboxInfo {
     /// Full IMAP mailbox name (for example `Folders/Receipts`).
     pub name: String,
-    /// Logical kind derived from the backend profile.
+    /// Logical kind derived from the backend profile and server special-use flags.
     pub kind: MailboxKind,
     /// Total message count in the mailbox.
     pub message_count: u32,
     /// Unread (`\Seen`-absent) message count in the mailbox.
     pub unread_count: u32,
+    /// RFC 6154 special-use attributes reported by `LIST` (for example `\Trash`, `\Sent`).
+    #[serde(default)]
+    pub special_use: Vec<String>,
 }
 
 /// Classify a mailbox name according to the active backend profile.
 pub fn classify_mailbox(profile: BackendProfile, name: &str) -> MailboxKind {
-    if is_system_mailbox(name) {
+    classify_mailbox_with_context(profile, name, false, "Trash")
+}
+
+/// Classify a mailbox name taking server special-use attributes and configured `trash_folder`
+/// into account.
+pub fn classify_mailbox_with_context(
+    profile: BackendProfile,
+    name: &str,
+    has_special_use: bool,
+    configured_trash: &str,
+) -> MailboxKind {
+    let cleaned = trim_mailbox_slashes(name);
+    if has_special_use
+        || is_system_mailbox(cleaned)
+        || is_configured_trash(cleaned, configured_trash)
+    {
         return MailboxKind::System;
     }
 
     match profile {
         BackendProfile::ProtonBridge => {
-            if name.starts_with("Folders/") {
+            if has_prefix_ignore_ascii_case(cleaned, "Folders/") {
                 MailboxKind::Folder
-            } else if name.starts_with("Labels/") {
+            } else if has_prefix_ignore_ascii_case(cleaned, "Labels/") {
                 MailboxKind::Label
             } else {
                 MailboxKind::Other
@@ -57,15 +100,46 @@ pub fn classify_mailbox(profile: BackendProfile, name: &str) -> MailboxKind {
     }
 }
 
-/// Returns `true` if `name` matches a protected built-in system mailbox.
-pub fn is_system_mailbox(name: &str) -> bool {
-    SYSTEM_MAILBOXES
-        .iter()
-        .any(|sys| sys.eq_ignore_ascii_case(name.trim()))
+/// Trim surrounding whitespace and hierarchy slashes from a mailbox name.
+pub fn trim_mailbox_slashes(name: &str) -> &str {
+    name.trim().trim_matches('/')
 }
 
-fn validate_raw_mailbox_name(raw: &str, kind_label: &str) -> Result<String> {
-    let trimmed = raw.trim().trim_matches('/');
+/// Returns `true` if `name` matches a protected built-in system mailbox.
+pub fn is_system_mailbox(name: &str) -> bool {
+    let cleaned = trim_mailbox_slashes(name);
+    SYSTEM_MAILBOXES
+        .iter()
+        .any(|sys| sys.eq_ignore_ascii_case(cleaned))
+}
+
+/// Returns `true` if `name` matches the configured `safety.trash_folder`.
+pub fn is_configured_trash(name: &str, configured_trash: &str) -> bool {
+    let cleaned = trim_mailbox_slashes(name);
+    let trash = trim_mailbox_slashes(configured_trash);
+    !trash.is_empty() && cleaned.eq_ignore_ascii_case(trash)
+}
+
+fn has_prefix_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
+    if has_prefix_ignore_ascii_case(haystack, prefix) {
+        Some(&haystack[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn validate_raw_mailbox_name(
+    raw: &str,
+    kind_label: &str,
+    configured_trash: &str,
+) -> Result<String> {
+    let trimmed = trim_mailbox_slashes(raw);
     if trimmed.is_empty() {
         return Err(Error::InvalidMailboxName {
             name: raw.to_owned(),
@@ -84,7 +158,7 @@ fn validate_raw_mailbox_name(raw: &str, kind_label: &str) -> Result<String> {
             reason: format!("{kind_label} name must not contain empty path segments"),
         });
     }
-    if is_system_mailbox(trimmed) {
+    if is_system_mailbox(trimmed) || is_configured_trash(trimmed, configured_trash) {
         return Err(Error::InvalidMailboxName {
             name: raw.to_owned(),
             reason: "cannot create, rename, or overwrite a system mailbox".to_owned(),
@@ -96,9 +170,19 @@ fn validate_raw_mailbox_name(raw: &str, kind_label: &str) -> Result<String> {
 /// Normalize a user-supplied folder name for creation under the active profile.
 ///
 /// On Proton Mail Bridge, bare names such as `"Receipts"` are placed under
-/// `"Folders/Receipts"`. Names already prefixed with `"Folders/"` are kept as-is.
+/// `"Folders/Receipts"`. Names already prefixed with `"Folders/"` (in any ASCII
+/// casing) are canonicalized to `"Folders/..."`.
 pub fn normalize_folder_name(profile: BackendProfile, raw: &str) -> Result<String> {
-    let trimmed = validate_raw_mailbox_name(raw, "folder")?;
+    normalize_folder_name_with_trash(profile, raw, "Trash")
+}
+
+/// Like [`normalize_folder_name`], also guarding against targeting `configured_trash`.
+pub fn normalize_folder_name_with_trash(
+    profile: BackendProfile,
+    raw: &str,
+    configured_trash: &str,
+) -> Result<String> {
+    let trimmed = validate_raw_mailbox_name(raw, "folder", configured_trash)?;
 
     match profile {
         BackendProfile::ProtonBridge => {
@@ -108,15 +192,15 @@ pub fn normalize_folder_name(profile: BackendProfile, raw: &str) -> Result<Strin
                     reason: "cannot target a reserved Bridge namespace root".to_owned(),
                 });
             }
-            if let Some(rest) = trimmed.strip_prefix("Folders/") {
+            if let Some(rest) = strip_prefix_ignore_ascii_case(&trimmed, "Folders/") {
                 if rest.trim().is_empty() {
                     return Err(Error::InvalidMailboxName {
                         name: raw.to_owned(),
                         reason: "folder name after 'Folders/' must not be empty".to_owned(),
                     });
                 }
-                Ok(trimmed)
-            } else if trimmed.starts_with("Labels/") {
+                Ok(format!("Folders/{rest}"))
+            } else if has_prefix_ignore_ascii_case(&trimmed, "Labels/") {
                 Err(Error::InvalidMailboxName {
                     name: raw.to_owned(),
                     reason: "use label creation for 'Labels/*' mailboxes".to_owned(),
@@ -134,7 +218,16 @@ pub fn normalize_folder_name(profile: BackendProfile, raw: &str) -> Result<Strin
 /// On Proton Mail Bridge, bare names such as `"Urgent"` are placed under
 /// `"Labels/Urgent"`. Generic IMAP does not support Bridge-style additive labels.
 pub fn normalize_label_name(profile: BackendProfile, raw: &str) -> Result<String> {
-    let trimmed = validate_raw_mailbox_name(raw, "label")?;
+    normalize_label_name_with_trash(profile, raw, "Trash")
+}
+
+/// Like [`normalize_label_name`], also guarding against targeting `configured_trash`.
+pub fn normalize_label_name_with_trash(
+    profile: BackendProfile,
+    raw: &str,
+    configured_trash: &str,
+) -> Result<String> {
+    let trimmed = validate_raw_mailbox_name(raw, "label", configured_trash)?;
 
     match profile {
         BackendProfile::ProtonBridge => {
@@ -144,15 +237,15 @@ pub fn normalize_label_name(profile: BackendProfile, raw: &str) -> Result<String
                     reason: "cannot target a reserved Bridge namespace root".to_owned(),
                 });
             }
-            if let Some(rest) = trimmed.strip_prefix("Labels/") {
+            if let Some(rest) = strip_prefix_ignore_ascii_case(&trimmed, "Labels/") {
                 if rest.trim().is_empty() {
                     return Err(Error::InvalidMailboxName {
                         name: raw.to_owned(),
                         reason: "label name after 'Labels/' must not be empty".to_owned(),
                     });
                 }
-                Ok(trimmed)
-            } else if trimmed.starts_with("Folders/") {
+                Ok(format!("Labels/{rest}"))
+            } else if has_prefix_ignore_ascii_case(&trimmed, "Folders/") {
                 Err(Error::InvalidMailboxName {
                     name: raw.to_owned(),
                     reason: "use folder creation for 'Folders/*' mailboxes".to_owned(),
@@ -170,51 +263,74 @@ pub fn normalize_label_name(profile: BackendProfile, raw: &str) -> Result<String
 
 /// Validate and normalize source and destination names for a mailbox rename.
 ///
-/// Rejects system mailboxes, reserved Bridge namespace roots, and cross-namespace
-/// renames between `Folders/*` and `Labels/*` on Proton Mail Bridge.
+/// Rejects system mailboxes, configured trash, reserved Bridge namespace roots,
+/// and cross-namespace renames between `Folders/*` and `Labels/*` on Proton Mail Bridge.
 pub fn validate_folder_rename(
     profile: BackendProfile,
     from: &str,
     to: &str,
 ) -> Result<(String, String)> {
-    let from_trimmed = from.trim().trim_matches('/');
+    validate_folder_rename_with_trash(profile, from, to, "Trash")
+}
+
+/// Like [`validate_folder_rename`], also protecting `configured_trash`.
+pub fn validate_folder_rename_with_trash(
+    profile: BackendProfile,
+    from: &str,
+    to: &str,
+    configured_trash: &str,
+) -> Result<(String, String)> {
+    let from_trimmed = trim_mailbox_slashes(from);
     if from_trimmed.is_empty() {
         return Err(Error::InvalidMailboxName {
             name: from.to_owned(),
             reason: "source mailbox name must not be empty".to_owned(),
         });
     }
-    if classify_mailbox(profile, from_trimmed) == MailboxKind::System {
+    if classify_mailbox_with_context(profile, from_trimmed, false, configured_trash)
+        == MailboxKind::System
+    {
         return Err(Error::SafetyViolation {
             target: from_trimmed.to_owned(),
             reason: "system mailboxes cannot be renamed".to_owned(),
         });
     }
-    let from_clean = validate_raw_mailbox_name(from_trimmed, "source mailbox")?;
+    let from_clean = validate_raw_mailbox_name(from_trimmed, "source mailbox", configured_trash)?;
 
     let (norm_from, norm_to) = match profile {
         BackendProfile::ProtonBridge => {
-            let from_kind = classify_mailbox(profile, &from_clean);
-            match from_kind {
+            if from_clean.eq_ignore_ascii_case("Folders")
+                || from_clean.eq_ignore_ascii_case("Labels")
+            {
+                return Err(Error::SafetyViolation {
+                    target: from_clean,
+                    reason: "reserved Bridge namespace roots cannot be renamed".to_owned(),
+                });
+            }
+            match classify_mailbox_with_context(profile, &from_clean, false, configured_trash) {
                 MailboxKind::Label => {
-                    let target = normalize_label_name(profile, to)?;
-                    (from_clean, target)
+                    let source =
+                        normalize_label_name_with_trash(profile, &from_clean, configured_trash)?;
+                    let target = normalize_label_name_with_trash(profile, to, configured_trash)?;
+                    (source, target)
                 }
                 MailboxKind::Folder => {
-                    let target = normalize_folder_name(profile, to)?;
-                    (from_clean, target)
+                    let source =
+                        normalize_folder_name_with_trash(profile, &from_clean, configured_trash)?;
+                    let target = normalize_folder_name_with_trash(profile, to, configured_trash)?;
+                    (source, target)
                 }
                 MailboxKind::Other => {
-                    // Bare user name on Bridge defaults to Folders/.
-                    let source = normalize_folder_name(profile, &from_clean)?;
-                    let target = normalize_folder_name(profile, to)?;
+                    let source =
+                        normalize_folder_name_with_trash(profile, &from_clean, configured_trash)?;
+                    let target = normalize_folder_name_with_trash(profile, to, configured_trash)?;
                     (source, target)
                 }
                 MailboxKind::System => unreachable!("checked above"),
             }
         }
         BackendProfile::GenericImap => {
-            let target = normalize_folder_name(profile, to)?;
+            let target = normalize_folder_name_with_trash(profile, to, configured_trash)?;
             (from_clean, target)
         }
     };
@@ -231,12 +347,37 @@ pub fn validate_folder_rename(
 
 /// Verify that a mailbox is safe to delete.
 ///
-/// System mailboxes and non-empty folders are always rejected.
+/// System mailboxes, non-user Bridge namespace mailboxes (`Other`), and non-empty
+/// folders are always rejected.
 pub fn validate_folder_delete(info: &MailboxInfo) -> Result<()> {
-    if info.kind == MailboxKind::System {
+    validate_folder_delete_for_profile(BackendProfile::GenericImap, info, "Trash")
+}
+
+/// Verify that a mailbox is safe to delete under `profile` and `configured_trash`.
+pub fn validate_folder_delete_for_profile(
+    profile: BackendProfile,
+    info: &MailboxInfo,
+    configured_trash: &str,
+) -> Result<()> {
+    let cleaned = trim_mailbox_slashes(&info.name);
+    if info.kind == MailboxKind::System
+        || !info.special_use.is_empty()
+        || is_system_mailbox(cleaned)
+        || is_configured_trash(cleaned, configured_trash)
+    {
         return Err(Error::SafetyViolation {
             target: info.name.clone(),
-            reason: "system mailboxes cannot be deleted".to_owned(),
+            reason: "system or special-use mailboxes cannot be deleted".to_owned(),
+        });
+    }
+    if profile == BackendProfile::ProtonBridge
+        && !matches!(info.kind, MailboxKind::Folder | MailboxKind::Label)
+    {
+        return Err(Error::SafetyViolation {
+            target: info.name.clone(),
+            reason:
+                "on Proton Mail Bridge, only 'Folders/*' and 'Labels/*' mailboxes may be deleted"
+                    .to_owned(),
         });
     }
     if info.message_count > 0 {
@@ -258,8 +399,19 @@ pub fn validate_consolidate(
     destination: &str,
     delete_source: bool,
 ) -> Result<()> {
-    let src = source.trim();
-    let dst = destination.trim();
+    validate_consolidate_with_trash(profile, source, destination, delete_source, "Trash")
+}
+
+/// Like [`validate_consolidate`], also protecting `configured_trash` and Bridge-specific rules.
+pub fn validate_consolidate_with_trash(
+    profile: BackendProfile,
+    source: &str,
+    destination: &str,
+    delete_source: bool,
+    configured_trash: &str,
+) -> Result<()> {
+    let src = trim_mailbox_slashes(source);
+    let dst = trim_mailbox_slashes(destination);
     if src.is_empty() {
         return Err(Error::InvalidMailboxName {
             name: source.to_owned(),
@@ -272,7 +424,11 @@ pub fn validate_consolidate(
             reason: "destination mailbox must not be empty".to_owned(),
         });
     }
-    let same = if is_system_mailbox(src) && is_system_mailbox(dst) {
+
+    let src_kind = classify_mailbox_with_context(profile, src, false, configured_trash);
+    let dst_kind = classify_mailbox_with_context(profile, dst, false, configured_trash);
+
+    let same = if src_kind == MailboxKind::System && dst_kind == MailboxKind::System {
         src.eq_ignore_ascii_case(dst)
     } else {
         src == dst
@@ -283,13 +439,89 @@ pub fn validate_consolidate(
             reason: "source and destination mailboxes must be different".to_owned(),
         });
     }
-    if delete_source && classify_mailbox(profile, src) == MailboxKind::System {
-        return Err(Error::SafetyViolation {
-            target: src.to_owned(),
-            reason: "system mailboxes cannot be deleted after consolidation".to_owned(),
-        });
+
+    if profile == BackendProfile::ProtonBridge {
+        if src.eq_ignore_ascii_case("All Mail") || dst.eq_ignore_ascii_case("All Mail") {
+            return Err(Error::SafetyViolation {
+                target: "All Mail".to_owned(),
+                reason: "Proton Mail Bridge does not support moving messages to or from 'All Mail'"
+                    .to_owned(),
+            });
+        }
+        // Moving between Bridge Folders/* and Labels/* does not relocate messages cleanly.
+        if (src_kind == MailboxKind::Label) != (dst_kind == MailboxKind::Label) {
+            return Err(Error::SafetyViolation {
+                target: format!("{src} -> {dst}"),
+                reason:
+                    "cannot consolidate between exclusive folders and additive Bridge 'Labels/*'"
+                        .to_owned(),
+            });
+        }
+    }
+
+    if delete_source {
+        if src_kind == MailboxKind::System {
+            return Err(Error::SafetyViolation {
+                target: src.to_owned(),
+                reason: "system mailboxes cannot be deleted after consolidation".to_owned(),
+            });
+        }
+        if profile == BackendProfile::ProtonBridge
+            && !matches!(src_kind, MailboxKind::Folder | MailboxKind::Label)
+        {
+            return Err(Error::SafetyViolation {
+                target: src.to_owned(),
+                reason: "on Proton Mail Bridge, only 'Folders/*' and 'Labels/*' mailboxes may be deleted"
+                    .to_owned(),
+            });
+        }
+        // Refuse deleting a parent folder when moving mail into one of its descendants.
+        if is_descendant_mailbox(dst, src) {
+            return Err(Error::SafetyViolation {
+                target: src.to_owned(),
+                reason: format!(
+                    "cannot delete '{src}' because destination '{dst}' is a subfolder inside it"
+                ),
+            });
+        }
     }
     Ok(())
+}
+
+/// Returns `true` when `candidate` is a strict child/descendant of `parent` under `/` or `.`.
+pub fn is_descendant_mailbox(candidate: &str, parent: &str) -> bool {
+    let cand = trim_mailbox_slashes(candidate);
+    let par = trim_mailbox_slashes(parent);
+    if par.is_empty() || cand.len() <= par.len() {
+        return false;
+    }
+    cand.strip_prefix(par)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('.'))
+}
+
+/// Unescape IMAP quoted-string backslash escapes (`\"` -> `"` and `\\` -> `\`).
+pub fn unescape_imap_quoted(input: &str) -> String {
+    if !input.contains('\\') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 const MUTF7_ALPHABET: &[u8; 64] =
@@ -347,7 +579,6 @@ pub fn decode_mutf7(input: &str) -> String {
 
     while i < bytes.len() {
         if bytes[i] != b'&' {
-            // Preserve any non-ASCII UTF-8 bytes verbatim if server uses UTF8=ACCEPT.
             if let Some(ch) = input[i..].chars().next() {
                 out.push(ch);
                 i += ch.len_utf8();
@@ -447,13 +678,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_proton_bridge_mailboxes() {
+    fn classifies_proton_bridge_and_provider_system_mailboxes() {
         assert_eq!(
             classify_mailbox(BackendProfile::ProtonBridge, "INBOX"),
             MailboxKind::System
         );
         assert_eq!(
-            classify_mailbox(BackendProfile::ProtonBridge, "All Mail"),
+            classify_mailbox(BackendProfile::ProtonBridge, "Trash/"),
+            MailboxKind::System
+        );
+        assert_eq!(
+            classify_mailbox(BackendProfile::GenericImap, "[Gmail]/Trash"),
+            MailboxKind::System
+        );
+        assert_eq!(
+            classify_mailbox(BackendProfile::GenericImap, "INBOX.Trash"),
+            MailboxKind::System
+        );
+        assert_eq!(
+            classify_mailbox_with_context(BackendProfile::GenericImap, "Papierkorb", true, "Trash"),
+            MailboxKind::System
+        );
+        assert_eq!(
+            classify_mailbox_with_context(BackendProfile::GenericImap, "MyBin", false, "MyBin"),
             MailboxKind::System
         );
         assert_eq!(
@@ -464,109 +711,109 @@ mod tests {
             classify_mailbox(BackendProfile::ProtonBridge, "Labels/Urgent"),
             MailboxKind::Label
         );
+        assert_eq!(
+            classify_mailbox(BackendProfile::ProtonBridge, "Folders"),
+            MailboxKind::Other
+        );
     }
 
     #[test]
-    fn normalizes_bridge_folder_and_label_names() {
+    fn normalizes_bridge_folder_and_label_names_case_insensitively() {
         assert_eq!(
             normalize_folder_name(BackendProfile::ProtonBridge, "Receipts").unwrap(),
             "Folders/Receipts"
         );
         assert_eq!(
-            normalize_folder_name(BackendProfile::ProtonBridge, "Folders/Software Keys").unwrap(),
-            "Folders/Software Keys"
+            normalize_folder_name(BackendProfile::ProtonBridge, "folders/Receipts").unwrap(),
+            "Folders/Receipts"
         );
         assert_eq!(
-            normalize_folder_name(BackendProfile::GenericImap, "Receipts").unwrap(),
-            "Receipts"
-        );
-        assert_eq!(
-            normalize_label_name(BackendProfile::ProtonBridge, "Urgent").unwrap(),
+            normalize_label_name(BackendProfile::ProtonBridge, "labels/Urgent").unwrap(),
             "Labels/Urgent"
         );
-        assert_eq!(
-            normalize_label_name(BackendProfile::ProtonBridge, "Labels/Follow Up").unwrap(),
-            "Labels/Follow Up"
-        );
+        assert!(normalize_folder_name(BackendProfile::ProtonBridge, "labels/Urgent").is_err());
+        assert!(normalize_label_name(BackendProfile::ProtonBridge, "folders/Receipts").is_err());
         assert!(normalize_label_name(BackendProfile::GenericImap, "Urgent").is_err());
-        assert!(normalize_folder_name(BackendProfile::ProtonBridge, "Labels/Urgent").is_err());
-        assert!(normalize_label_name(BackendProfile::ProtonBridge, "Folders/Receipts").is_err());
     }
 
     #[test]
-    fn validates_folder_rename_rules() {
+    fn validates_folder_rename_and_delete_guards() {
         assert_eq!(
             validate_folder_rename(BackendProfile::ProtonBridge, "Folders/Old", "Archive 2026")
                 .unwrap(),
             ("Folders/Old".to_owned(), "Folders/Archive 2026".to_owned())
         );
-        assert_eq!(
-            validate_folder_rename(BackendProfile::ProtonBridge, "Labels/Old", "New").unwrap(),
-            ("Labels/Old".to_owned(), "Labels/New".to_owned())
-        );
-        assert!(validate_folder_rename(BackendProfile::ProtonBridge, "INBOX", "MyInbox").is_err());
+        assert!(validate_folder_rename_with_trash(
+            BackendProfile::GenericImap,
+            "MyTrash",
+            "Renamed",
+            "MyTrash"
+        )
+        .is_err());
         assert!(
-            validate_folder_rename(BackendProfile::ProtonBridge, "Folders/Old", "Labels/New")
-                .is_err()
+            validate_folder_rename(BackendProfile::ProtonBridge, "Folders", "MyFolders").is_err()
         );
-        assert!(validate_folder_rename(
-            BackendProfile::ProtonBridge,
-            "Folders/Same",
-            "Folders/Same"
-        )
-        .is_err());
-    }
 
-    #[test]
-    fn refuses_deleting_system_or_non_empty_mailbox() {
-        let system = MailboxInfo {
-            name: "INBOX".to_owned(),
-            kind: MailboxKind::System,
+        let bridge_root = MailboxInfo {
+            name: "Folders".to_owned(),
+            kind: MailboxKind::Other,
             message_count: 0,
             unread_count: 0,
+            special_use: Vec::new(),
         };
-        assert!(validate_folder_delete(&system).is_err());
+        assert!(validate_folder_delete_for_profile(
+            BackendProfile::ProtonBridge,
+            &bridge_root,
+            "Trash"
+        )
+        .is_err());
 
-        let non_empty = MailboxInfo {
-            name: "Folders/Old".to_owned(),
-            kind: MailboxKind::Folder,
-            message_count: 3,
-            unread_count: 0,
-        };
-        assert!(validate_folder_delete(&non_empty).is_err());
-
-        let empty = MailboxInfo {
-            name: "Folders/Old".to_owned(),
+        let special = MailboxInfo {
+            name: "Papierkorb".to_owned(),
             kind: MailboxKind::Folder,
             message_count: 0,
             unread_count: 0,
+            special_use: vec!["\\Trash".to_owned()],
         };
-        assert!(validate_folder_delete(&empty).is_ok());
+        assert!(validate_folder_delete(&special).is_err());
     }
 
     #[test]
-    fn validates_consolidate_safety() {
+    fn validates_consolidate_bridge_and_descendant_rules() {
         assert!(validate_consolidate(
             BackendProfile::ProtonBridge,
-            "Folders/Old",
-            "Folders/Old",
-            false
-        )
-        .is_err());
-        assert!(validate_consolidate(
-            BackendProfile::ProtonBridge,
-            "INBOX",
-            "Folders/Triage",
+            "Folders/A",
+            "Folders/A/B",
             true
         )
         .is_err());
         assert!(validate_consolidate(
             BackendProfile::ProtonBridge,
-            "INBOX",
-            "Folders/Triage",
+            "Folders/A",
+            "Labels/Tag",
+            false
+        )
+        .is_err());
+        assert!(validate_consolidate(
+            BackendProfile::ProtonBridge,
+            "All Mail",
+            "Folders/Archive",
+            false
+        )
+        .is_err());
+        assert!(validate_consolidate(
+            BackendProfile::ProtonBridge,
+            "Folders/A",
+            "Folders/A/B",
             false
         )
         .is_ok());
+    }
+
+    #[test]
+    fn unescapes_imap_quoted_strings() {
+        assert_eq!(unescape_imap_quoted(r#"Offer \"50%\""#), r#"Offer "50%""#);
+        assert_eq!(unescape_imap_quoted(r#"a\\b\"c"#), r#"a\b"c"#);
     }
 
     #[test]

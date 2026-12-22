@@ -26,6 +26,8 @@ futures-util = "0.3"
 imap-proto = "0.17"
 # Cross-platform OS keyring lookup (Secret Service, Keychain, Credential Manager).
 keyring = "4"
+# Compile out `trace!` globally so async-imap cannot log raw LOGIN credentials.
+log = { version = "0.4", features = ["max_level_debug", "release_max_level_info"] }
 # RFC 5322 and MIME message/header parser for read_message and RFC 2047 decoding.
 mail-parser = { version = "1", features = ["full_encoding"] }
 # Ephemeral self-signed localhost certificates for mock TLS integration tests.

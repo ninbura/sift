@@ -4,8 +4,9 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::imap::ImapBackend;
 use crate::mailbox::{
-    classify_mailbox, normalize_folder_name, normalize_label_name, validate_consolidate,
-    validate_folder_delete, validate_folder_rename, MailboxInfo,
+    classify_mailbox_with_context, normalize_folder_name_with_trash,
+    normalize_label_name_with_trash, trim_mailbox_slashes, validate_consolidate_with_trash,
+    validate_folder_delete_for_profile, validate_folder_rename_with_trash, MailboxInfo,
 };
 use crate::triage::{
     aggregate_senders, build_imap_search_criteria, chunk_uids, filter_messages, parse_raw_message,
@@ -57,8 +58,8 @@ impl<B: ImapBackend> MailEngine<B> {
         request: &SenderSummaryRequest,
     ) -> Result<SenderSummaryReport> {
         let folder = require_non_empty_folder(&request.folder)?;
-        let uids = self.backend.list_uids(&folder, "ALL").await?;
-        let headers = self.backend.fetch_headers(&folder, &uids).await?;
+        let listing = self.backend.list_uids(&folder, "ALL").await?;
+        let headers = self.backend.fetch_headers(&folder, &listing.uids).await?;
         Ok(aggregate_senders(
             &folder,
             &headers,
@@ -71,20 +72,23 @@ impl<B: ImapBackend> MailEngine<B> {
     pub async fn list_messages(&mut self, request: &ListMessagesRequest) -> Result<MessagePage> {
         let folder = require_non_empty_folder(&request.folder)?;
         let limit = clamp_limit(request.limit);
-        let mut uids = self.backend.list_uids(&folder, "ALL").await?;
+        let listing = self.backend.list_uids(&folder, "ALL").await?;
+        let mut uids = listing.uids;
         if request.newest_first {
             uids.reverse();
         }
 
         let total_messages = uids.len();
         let page_uids: Vec<u32> = uids.into_iter().skip(request.offset).take(limit).collect();
+        let consumed = page_uids.len();
 
         let mut messages = self.backend.fetch_headers(&folder, &page_uids).await?;
         sort_summaries(&mut messages, request.newest_first);
 
-        let has_more = request.offset.saturating_add(messages.len()) < total_messages;
+        let has_more = request.offset.saturating_add(consumed) < total_messages;
         Ok(MessagePage {
             folder,
+            uid_validity: listing.uid_validity,
             total_messages,
             offset: request.offset,
             limit,
@@ -98,8 +102,8 @@ impl<B: ImapBackend> MailEngine<B> {
         let folder = require_non_empty_folder(&query.folder)?;
         let limit = clamp_limit(query.limit);
         let criteria = build_imap_search_criteria(query);
-        let candidate_uids = self.backend.list_uids(&folder, &criteria).await?;
-        let headers = self.backend.fetch_headers(&folder, &candidate_uids).await?;
+        let listing = self.backend.list_uids(&folder, &criteria).await?;
+        let headers = self.backend.fetch_headers(&folder, &listing.uids).await?;
 
         let mut matched = filter_messages(&headers, query);
         sort_summaries(&mut matched, true);
@@ -111,6 +115,7 @@ impl<B: ImapBackend> MailEngine<B> {
 
         Ok(MessagePage {
             folder,
+            uid_validity: listing.uid_validity,
             total_messages,
             offset: query.offset,
             limit,
@@ -137,63 +142,129 @@ impl<B: ImapBackend> MailEngine<B> {
     /// Returns the normalized mailbox name that was created.
     pub async fn create_folder(&mut self, raw_name: &str, is_label: bool) -> Result<String> {
         let normalized = if is_label {
-            normalize_label_name(self.config.profile, raw_name)?
+            normalize_label_name_with_trash(
+                self.config.profile,
+                raw_name,
+                &self.config.safety.trash_folder,
+            )?
         } else {
-            normalize_folder_name(self.config.profile, raw_name)?
+            normalize_folder_name_with_trash(
+                self.config.profile,
+                raw_name,
+                &self.config.safety.trash_folder,
+            )?
         };
         self.backend.create_mailbox(&normalized).await?;
         Ok(normalized)
     }
 
-    /// Rename a user folder or label. Rejects system mailboxes and cross-namespace renames.
+    /// Rename a user folder or label. Rejects system mailboxes, configured trash,
+    /// RFC 6154 special-use mailboxes, and cross-namespace renames.
     ///
     /// Returns `(normalized_from, normalized_to)`.
     pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(String, String)> {
-        let (norm_from, norm_to) = validate_folder_rename(self.config.profile, from, to)?;
+        let (norm_from, norm_to) = validate_folder_rename_with_trash(
+            self.config.profile,
+            from,
+            to,
+            &self.config.safety.trash_folder,
+        )?;
+        // Also check server-reported special-use flags on the source mailbox.
+        let status = self.backend.mailbox_status(&norm_from).await?;
+        if !status.special_use.is_empty() {
+            return Err(Error::SafetyViolation {
+                target: norm_from,
+                reason: format!(
+                    "special-use mailbox ({}) cannot be renamed",
+                    status.special_use.join(", ")
+                ),
+            });
+        }
         self.backend.rename_mailbox(&norm_from, &norm_to).await?;
         Ok((norm_from, norm_to))
     }
 
-    /// Delete a user folder or label after checking live `STATUS` and verifying it is empty.
+    /// Delete a user folder or label only after verifying it is not a system or
+    /// special-use mailbox, has no child subfolders, and is empty per both live
+    /// `STATUS` and live `EXAMINE`.
+    ///
+    /// Note: RFC 3501 IMAP does not provide an atomic delete-if-empty command, so
+    /// Sift performs live `STATUS` + live `EXAMINE` + child-mailbox checks right
+    /// before issuing `DELETE`.
     pub async fn delete_folder(&mut self, name: &str) -> Result<MailboxInfo> {
         let mailbox = require_non_empty_folder(name)?;
-        // Reject system mailboxes before even issuing STATUS.
+        // Reject known system/configured-trash/non-user mailboxes before touching the server.
         let provisional = MailboxInfo {
             name: mailbox.clone(),
-            kind: classify_mailbox(self.config.profile, &mailbox),
+            kind: classify_mailbox_with_context(
+                self.config.profile,
+                &mailbox,
+                false,
+                &self.config.safety.trash_folder,
+            ),
             message_count: 0,
             unread_count: 0,
+            special_use: Vec::new(),
         };
-        validate_folder_delete(&provisional)?;
+        validate_folder_delete_for_profile(
+            self.config.profile,
+            &provisional,
+            &self.config.safety.trash_folder,
+        )?;
 
-        let status = self.backend.mailbox_status(&mailbox).await?;
-        validate_folder_delete(&status)?;
-        self.backend.delete_mailbox(&status.name).await?;
-        Ok(status)
+        self.verify_and_delete_empty(&mailbox).await
     }
 
     /// Move all messages from `source` into `destination`, optionally deleting `source`
-    /// only after confirming it is empty.
+    /// only after confirming it has no remaining messages or child folders.
     ///
     /// Defaults to `dry_run = true` (per `Config::safety.dry_run_by_default`).
+    /// Persistent batch undo-log recording lands in Step 2; if a multi-chunk move
+    /// fails partway through, the returned error reports how many messages were
+    /// already confirmed moved.
     pub async fn consolidate_folder(
         &mut self,
         request: &ConsolidateRequest,
     ) -> Result<ConsolidateReport> {
         let source = require_non_empty_folder(&request.source)?;
         let destination = require_non_empty_folder(&request.destination)?;
-        validate_consolidate(
+        validate_consolidate_with_trash(
             self.config.profile,
             &source,
             &destination,
             request.delete_source,
+            &self.config.safety.trash_folder,
         )?;
 
-        // Confirm both mailboxes exist before doing anything.
+        // Confirm both mailboxes exist and inspect special-use flags before doing anything.
         let src_status = self.backend.mailbox_status(&source).await?;
         let _dst_status = self.backend.mailbox_status(&destination).await?;
+        if request.delete_source {
+            // Check system/special-use + child folders even during dry_run so callers learn early.
+            let provisional = MailboxInfo {
+                message_count: 0,
+                ..src_status.clone()
+            };
+            validate_folder_delete_for_profile(
+                self.config.profile,
+                &provisional,
+                &self.config.safety.trash_folder,
+            )?;
+            let children = self.backend.list_children(&source).await?;
+            if !children.is_empty() {
+                return Err(Error::SafetyViolation {
+                    target: source.clone(),
+                    reason: format!(
+                        "mailbox has {} subfolder(s) ({}); consolidate or remove children first",
+                        children.len(),
+                        children.join(", ")
+                    ),
+                });
+            }
+        }
 
-        let mut uids = self.backend.list_uids(&source, "ALL").await?;
+        let listing = self.backend.list_uids(&source, "ALL").await?;
+        let mut uids = listing.uids;
         let matched_count = uids.len();
 
         // Fetch up to 10 newest subjects for the preview/report.
@@ -231,17 +302,27 @@ impl<B: ImapBackend> MailEngine<B> {
         uids.sort_unstable();
         let mut moved_count = 0usize;
         for chunk in chunk_uids(&uids, self.config.safety.batch_size) {
-            self.backend
-                .move_uids(&source, &destination, &chunk)
-                .await?;
-            moved_count += chunk.len();
+            match self
+                .backend
+                .move_uids(&source, &destination, &chunk, listing.uid_validity)
+                .await
+            {
+                Ok(res) => moved_count += res.confirmed_count,
+                Err(err) => {
+                    return Err(Error::Imap {
+                        operation: format!("consolidate '{source}' -> '{destination}'"),
+                        detail: format!(
+                            "aborted after moving {moved_count}/{matched_count} message(s): {err}"
+                        ),
+                    });
+                }
+            }
         }
 
         let after_status = self.backend.mailbox_status(&source).await?;
         let mut source_deleted = false;
         if request.delete_source {
-            validate_folder_delete(&after_status)?;
-            self.backend.delete_mailbox(&source).await?;
+            self.verify_and_delete_empty(&source).await?;
             source_deleted = true;
         }
 
@@ -257,6 +338,40 @@ impl<B: ImapBackend> MailEngine<B> {
         })
     }
 
+    async fn verify_and_delete_empty(&mut self, mailbox: &str) -> Result<MailboxInfo> {
+        let status = self.backend.mailbox_status(mailbox).await?;
+        validate_folder_delete_for_profile(
+            self.config.profile,
+            &status,
+            &self.config.safety.trash_folder,
+        )?;
+
+        let children = self.backend.list_children(mailbox).await?;
+        if !children.is_empty() {
+            return Err(Error::SafetyViolation {
+                target: mailbox.to_owned(),
+                reason: format!(
+                    "mailbox has {} subfolder(s) ({}); remove or move subfolders first",
+                    children.len(),
+                    children.join(", ")
+                ),
+            });
+        }
+
+        let (exists, _) = self.backend.examine_mailbox(mailbox).await?;
+        if exists > 0 {
+            return Err(Error::SafetyViolation {
+                target: mailbox.to_owned(),
+                reason: format!(
+                    "live EXAMINE reported {exists} message(s); refusing to delete non-empty mailbox"
+                ),
+            });
+        }
+
+        self.backend.delete_mailbox(&status.name).await?;
+        Ok(status)
+    }
+
     /// Close the underlying IMAP session cleanly.
     pub async fn logout(&mut self) -> Result<()> {
         self.backend.logout().await
@@ -264,7 +379,7 @@ impl<B: ImapBackend> MailEngine<B> {
 }
 
 fn require_non_empty_folder(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
+    let trimmed = trim_mailbox_slashes(raw);
     if trimmed.is_empty() {
         return Err(Error::InvalidMailboxName {
             name: raw.to_owned(),
@@ -298,7 +413,8 @@ mod tests {
 
     use super::*;
     use crate::config::BackendProfile;
-    use crate::types::{EmailAddress, RawMessage};
+    use crate::mailbox::is_descendant_mailbox;
+    use crate::types::{EmailAddress, MoveBatchResult, RawMessage, UidListing};
 
     struct FakeMessage {
         summary: MessageSummary,
@@ -307,7 +423,11 @@ mod tests {
 
     struct FakeBackend {
         profile: BackendProfile,
+        trash_folder: String,
         mailboxes: BTreeMap<String, Vec<FakeMessage>>,
+        special_use: BTreeMap<String, Vec<String>>,
+        uid_validity: u32,
+        bump_uid_validity_on_move: bool,
         move_batches: Vec<Vec<u32>>,
         fail_to_drain_one: bool,
     }
@@ -382,9 +502,15 @@ mod tests {
             );
             mailboxes.insert("Folders/Receipts".to_owned(), Vec::new());
             mailboxes.insert("Folders/Empty".to_owned(), Vec::new());
+            mailboxes.insert("Folders/Parent".to_owned(), Vec::new());
+            mailboxes.insert("Folders/Parent/Child".to_owned(), Vec::new());
             Self {
                 profile: BackendProfile::ProtonBridge,
+                trash_folder: "Trash".to_owned(),
                 mailboxes,
+                special_use: BTreeMap::new(),
+                uid_validity: 42,
+                bump_uid_validity_on_move: false,
                 move_batches: Vec::new(),
                 fail_to_drain_one: false,
             }
@@ -427,11 +553,20 @@ mod tests {
             Ok(self
                 .mailboxes
                 .iter()
-                .map(|(name, msgs)| MailboxInfo {
-                    name: name.clone(),
-                    kind: classify_mailbox(self.profile, name),
-                    message_count: msgs.len() as u32,
-                    unread_count: msgs.iter().filter(|m| !m.summary.seen).count() as u32,
+                .map(|(name, msgs)| {
+                    let su = self.special_use.get(name).cloned().unwrap_or_default();
+                    MailboxInfo {
+                        name: name.clone(),
+                        kind: classify_mailbox_with_context(
+                            self.profile,
+                            name,
+                            !su.is_empty(),
+                            &self.trash_folder,
+                        ),
+                        message_count: msgs.len() as u32,
+                        unread_count: msgs.iter().filter(|m| !m.summary.seen).count() as u32,
+                        special_use: su,
+                    }
                 })
                 .collect())
         }
@@ -441,12 +576,36 @@ mod tests {
                 target: mailbox.to_owned(),
                 reason: "mailbox does not exist".to_owned(),
             })?;
+            let su = self.special_use.get(mailbox).cloned().unwrap_or_default();
             Ok(MailboxInfo {
                 name: mailbox.to_owned(),
-                kind: classify_mailbox(self.profile, mailbox),
+                kind: classify_mailbox_with_context(
+                    self.profile,
+                    mailbox,
+                    !su.is_empty(),
+                    &self.trash_folder,
+                ),
                 message_count: msgs.len() as u32,
                 unread_count: msgs.iter().filter(|m| !m.summary.seen).count() as u32,
+                special_use: su,
             })
+        }
+
+        async fn list_children(&mut self, mailbox: &str) -> Result<Vec<String>> {
+            Ok(self
+                .mailboxes
+                .keys()
+                .filter(|k| is_descendant_mailbox(k, mailbox))
+                .cloned()
+                .collect())
+        }
+
+        async fn examine_mailbox(&mut self, mailbox: &str) -> Result<(u32, Option<u32>)> {
+            let msgs = self.mailboxes.get(mailbox).ok_or_else(|| Error::NotFound {
+                target: mailbox.to_owned(),
+                reason: "mailbox does not exist".to_owned(),
+            })?;
+            Ok((msgs.len() as u32, Some(self.uid_validity)))
         }
 
         async fn create_mailbox(&mut self, mailbox: &str) -> Result<()> {
@@ -479,14 +638,17 @@ mod tests {
             Ok(())
         }
 
-        async fn list_uids(&mut self, mailbox: &str, _criteria: &str) -> Result<Vec<u32>> {
+        async fn list_uids(&mut self, mailbox: &str, _criteria: &str) -> Result<UidListing> {
             let msgs = self.mailboxes.get(mailbox).ok_or_else(|| Error::NotFound {
                 target: mailbox.to_owned(),
                 reason: "mailbox does not exist".to_owned(),
             })?;
             let mut uids: Vec<u32> = msgs.iter().map(|m| m.summary.uid).collect();
             uids.sort_unstable();
-            Ok(uids)
+            Ok(UidListing {
+                uid_validity: Some(self.uid_validity),
+                uids,
+            })
         }
 
         async fn fetch_headers(
@@ -528,7 +690,24 @@ mod tests {
             })
         }
 
-        async fn move_uids(&mut self, source: &str, destination: &str, uids: &[u32]) -> Result<()> {
+        async fn move_uids(
+            &mut self,
+            source: &str,
+            destination: &str,
+            uids: &[u32],
+            expected_uid_validity: Option<u32>,
+        ) -> Result<MoveBatchResult> {
+            if self.bump_uid_validity_on_move {
+                self.uid_validity += 1;
+            }
+            if let Some(exp) = expected_uid_validity {
+                if exp != self.uid_validity {
+                    return Err(Error::SafetyViolation {
+                        target: source.to_owned(),
+                        reason: "UIDVALIDITY changed".to_owned(),
+                    });
+                }
+            }
             self.move_batches.push(uids.to_vec());
             let mut moved = Vec::new();
             let src = self
@@ -549,6 +728,7 @@ mod tests {
                 }
             }
             *src = remaining;
+            let count = moved.len();
             let dst = self
                 .mailboxes
                 .get_mut(destination)
@@ -557,7 +737,9 @@ mod tests {
                     reason: "destination missing".to_owned(),
                 })?;
             dst.extend(moved);
-            Ok(())
+            Ok(MoveBatchResult {
+                confirmed_count: count,
+            })
         }
 
         async fn logout(&mut self) -> Result<()> {
@@ -566,15 +748,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_folder_enforces_empty_and_non_system() {
+    async fn delete_folder_enforces_empty_non_system_and_no_subfolders() {
         let mut engine = MailEngine::new(Config::default(), FakeBackend::bridge_fixture()).unwrap();
 
         assert!(engine.delete_folder("INBOX").await.is_err());
+        assert!(engine.delete_folder("Trash/").await.is_err());
         assert!(engine.delete_folder("Folders/Old Receipts").await.is_err());
+        // Parent folder with child subfolder must not be deleted even when empty.
+        let parent_err = engine.delete_folder("Folders/Parent").await.unwrap_err();
+        assert!(parent_err.to_string().contains("subfolder"));
 
         let deleted = engine.delete_folder("Folders/Empty").await.unwrap();
         assert_eq!(deleted.name, "Folders/Empty");
         assert!(!engine.backend().mailboxes.contains_key("Folders/Empty"));
+    }
+
+    #[tokio::test]
+    async fn protects_configured_trash_and_special_use_mailboxes() {
+        let mut cfg = Config {
+            profile: BackendProfile::GenericImap,
+            ..Config::default()
+        };
+        cfg.safety.trash_folder = "MyBin".to_owned();
+
+        let mut backend = FakeBackend::bridge_fixture();
+        backend.profile = BackendProfile::GenericImap;
+        backend.trash_folder = "MyBin".to_owned();
+        backend.mailboxes.insert("MyBin".to_owned(), Vec::new());
+        backend
+            .mailboxes
+            .insert("Papierkorb".to_owned(), Vec::new());
+        backend
+            .special_use
+            .insert("Papierkorb".to_owned(), vec!["\\Trash".to_owned()]);
+
+        let mut engine = MailEngine::new(cfg, backend).unwrap();
+        assert!(engine.delete_folder("MyBin").await.is_err());
+        assert!(engine.rename_folder("MyBin", "Other").await.is_err());
+        assert!(engine.delete_folder("Papierkorb").await.is_err());
+        assert!(engine.rename_folder("Papierkorb", "Other").await.is_err());
     }
 
     #[tokio::test]
@@ -620,12 +832,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consolidate_refuses_to_delete_source_if_messages_remain() {
+    async fn consolidate_aborts_on_uidvalidity_change_and_refuses_non_empty_delete() {
         let mut backend = FakeBackend::bridge_fixture();
-        backend.fail_to_drain_one = true;
+        backend.bump_uid_validity_on_move = true;
         let mut engine = MailEngine::new(Config::default(), backend).unwrap();
 
         let err = engine
+            .consolidate_folder(&ConsolidateRequest {
+                source: "Folders/Old Receipts".to_owned(),
+                destination: "Folders/Receipts".to_owned(),
+                delete_source: false,
+                dry_run: Some(false),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("UIDVALIDITY"));
+
+        let mut backend2 = FakeBackend::bridge_fixture();
+        backend2.fail_to_drain_one = true;
+        let mut engine2 = MailEngine::new(Config::default(), backend2).unwrap();
+        let err2 = engine2
             .consolidate_folder(&ConsolidateRequest {
                 source: "Folders/Old Receipts".to_owned(),
                 destination: "Folders/Receipts".to_owned(),
@@ -634,8 +860,8 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("still contains 1 message"));
-        assert!(engine
+        assert!(err2.to_string().contains("still contains 1 message"));
+        assert!(engine2
             .backend()
             .mailboxes
             .contains_key("Folders/Old Receipts"));
@@ -656,10 +882,12 @@ mod tests {
         query.has_attachments = Some(true);
         let page = engine.search_messages(&query).await.unwrap();
         assert_eq!(page.total_messages, 1);
+        assert_eq!(page.uid_validity, Some(42));
         assert_eq!(page.messages[0].uid, 3);
 
         let detail = engine.read_message("INBOX", 3).await.unwrap();
         assert_eq!(detail.subject, "Receipt #99");
         assert!(detail.text_body.unwrap().contains("Body for Receipt #99"));
+        assert!(detail.html_body.is_none());
     }
 }
