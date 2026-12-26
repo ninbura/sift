@@ -6,9 +6,25 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-imap.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+imap-proto.workspace = true
+keyring.workspace = true
+log.workspace = true
+mail-parser.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
 toml.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

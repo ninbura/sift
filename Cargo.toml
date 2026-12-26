@@ -15,10 +15,36 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 anyhow = "1"
+# Async IMAP4rev1 client over Tokio streams.
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+# RFC 3339 timestamps and IMAP date filtering.
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
+# Stream utilities for collecting async-imap response streams.
+futures-util = "0.3"
+# Typed IMAP envelope, bodystructure, and section path definitions.
+imap-proto = "0.17"
+# Cross-platform OS keyring lookup (Secret Service, Keychain, Credential Manager).
+keyring = "4"
+# Compile out `trace!` globally so async-imap cannot log raw LOGIN credentials.
+log = { version = "0.4", features = ["max_level_debug", "release_max_level_info"] }
+# RFC 5322 and MIME message/header parser for read_message and RFC 2047 decoding.
+mail-parser = { version = "1", features = ["full_encoding"] }
+# Ephemeral self-signed localhost certificates for mock TLS integration tests.
+rcgen = "0.14"
+# TLS configuration and localhost self-signed cert verification.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+# Typed TLS server names and PEM certificate parsing.
+rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+# Async runtime and TCP networking for IMAP/SMTP transports.
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+# Async Tokio TLS streams for STARTTLS and implicit TLS connections.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 toml = "0.8"
+# Mozilla CA root bundle for standard remote TLS verification.
+webpki-roots = "1"
 
 # Enforced in CI via `cargo clippy --workspace --all-targets -- -D warnings`.
 [workspace.lints.rust]
